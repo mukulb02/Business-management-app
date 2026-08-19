@@ -1,0 +1,86 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isAdmin == true;
+    }
+
+    // Users can read/update their own profile; only admins can grant admin
+    // rights (isAdmin must be flipped manually in the Firebase console or
+    // via a trusted server-side script — never expose that toggle in the app).
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow create: if isOwner(uid);
+      allow update: if isOwner(uid) &&
+        (!('isAdmin' in request.resource.data) ||
+          request.resource.data.isAdmin == resource.data.isAdmin);
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Anyone signed in can browse active products; only admins can create,
+    // delete, or edit the full product (name/price/images/etc). Signed-in
+    // customers may ALSO update just `stockCount` — placeOrder() (see
+    // firestore_service.dart) deducts stock as part of the same atomic
+    // transaction that creates their order, and that transaction runs
+    // under the *customer's* auth, not the admin's, so it needs this.
+    match /products/{productId} {
+      allow read: if resource.data.isActive == true || isAdmin();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() ||
+        (isSignedIn() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stockCount']));
+    }
+
+    // Inventory (raw materials): admin manages it fully from the Inventory
+    // screen. Any signed-in customer can read it and adjust only
+    // `quantityAvailable`/`updatedAt` — same reason as products above,
+    // placeOrder() deducts consumed materials in the same transaction.
+    match /inventory/{itemId} {
+      allow read: if isSignedIn();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() ||
+        (isSignedIn() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantityAvailable', 'updatedAt']));
+    }
+
+    // Orders: a user can create their own order and read only their own
+    // orders. Admins can additionally create "walk-in" orders on behalf of
+    // in-person/phone customers who don't have an app account (userId can
+    // be blank in that case), and can read/update/delete any order.
+    match /orders/{orderId} {
+      allow create: if (isSignedIn() && request.resource.data.userId == request.auth.uid) || isAdmin();
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      // Admins can change anything. A customer may ALSO cancel their own
+      // order (touching only status/updatedAt) as long as it hasn't started
+      // processing yet — see cancelOrder() in firestore_service.dart, which
+      // also restores the stock that was deducted when the order was placed.
+      allow update: if isAdmin() ||
+        (isSignedIn() &&
+          resource.data.userId == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+          request.resource.data.status == 'cancelled' &&
+          resource.data.status in ['placed', 'confirmed']);
+      allow delete: if isAdmin();
+    }
+
+    // Contact/support messages: any signed-in user can send one; only
+    // admins can read the inbox.
+    match /contactMessages/{messageId} {
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow read, update, delete: if isAdmin();
+    }
+  }
+}
